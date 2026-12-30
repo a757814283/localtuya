@@ -71,6 +71,8 @@ class LocaltuyaCover(LocalTuyaEntity, CoverEntity):
         self._state = self._stop_cmd
         self._previous_state = self._state
         self._current_cover_position = 0
+        self._got_status = False
+        self._stop_task = None
         _LOGGER.debug("Initialized cover [%s]", self.name)
 
     @property
@@ -127,7 +129,7 @@ class LocaltuyaCover(LocalTuyaEntity, CoverEntity):
             else:
                 self.debug("Closing to %f: delay %f", newpos, mydelay)
                 await self.async_close_cover()
-            self.hass.async_create_task(self.async_stop_after_timeout(mydelay))
+            self._schedule_stop_after_timeout(mydelay)
             self.debug("Done")
 
         elif self._config[CONF_POSITIONING_MODE] == COVER_MODE_POSITION:
@@ -139,6 +141,20 @@ class LocaltuyaCover(LocalTuyaEntity, CoverEntity):
                 await self._device.set_dp(
                     converted_position, self._config[CONF_SET_POSITION_DP]
                 )
+
+    def _schedule_stop_after_timeout(self, delay_sec):
+        """Schedule a stop command, replacing any pending one."""
+        self._cancel_scheduled_stop()
+        self._stop_task = self.hass.async_create_task(
+            self.async_stop_after_timeout(delay_sec)
+        )
+
+    def _cancel_scheduled_stop(self):
+        """Cancel a pending scheduled stop command."""
+        task = self._stop_task
+        self._stop_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
 
     async def async_stop_after_timeout(self, delay_sec):
         """Stop the cover if timeout (max movement span) occurred."""
@@ -152,10 +168,8 @@ class LocaltuyaCover(LocalTuyaEntity, CoverEntity):
         if self._config[CONF_POSITIONING_MODE] == COVER_MODE_TIMED:
             # for timed positioning, stop the cover after a full opening timespan
             # instead of waiting the internal timeout
-            self.hass.async_create_task(
-                self.async_stop_after_timeout(
-                    self._config[CONF_SPAN_TIME] + COVER_TIMEOUT_TOLERANCE
-                )
+            self._schedule_stop_after_timeout(
+                self._config[CONF_SPAN_TIME] + COVER_TIMEOUT_TOLERANCE
             )
 
     async def async_close_cover(self, **kwargs):
@@ -165,15 +179,14 @@ class LocaltuyaCover(LocalTuyaEntity, CoverEntity):
         if self._config[CONF_POSITIONING_MODE] == COVER_MODE_TIMED:
             # for timed positioning, stop the cover after a full opening timespan
             # instead of waiting the internal timeout
-            self.hass.async_create_task(
-                self.async_stop_after_timeout(
-                    self._config[CONF_SPAN_TIME] + COVER_TIMEOUT_TOLERANCE
-                )
+            self._schedule_stop_after_timeout(
+                self._config[CONF_SPAN_TIME] + COVER_TIMEOUT_TOLERANCE
             )
 
     async def async_stop_cover(self, **kwargs):
         """Stop the cover."""
         self.debug("Launching command %s to cover ", self._stop_cmd)
+        self._cancel_scheduled_stop()
         await self._device.set_dp(self._stop_cmd, self._dp_id)
 
     def status_restored(self, stored_state):
@@ -192,8 +205,23 @@ class LocaltuyaCover(LocalTuyaEntity, CoverEntity):
             self._open_cmd = self._open_cmd.upper()
             self._close_cmd = self._close_cmd.upper()
             self._stop_cmd = self._stop_cmd.upper()
+        if not self._got_status:
+            # The first status may still echo the last command issued long ago
+            # (devices like curtains never report the end of movement), so
+            # treat the cover as stopped to avoid showing "opening"/"closing"
+            # forever after a restart.
+            self._got_status = True
+            if self._config[CONF_POSITIONING_MODE] == COVER_MODE_TIMED and self._state in (
+                self._open_cmd,
+                self._close_cmd,
+            ):
+                self._state = self._stop_cmd
+                self._previous_state = self._stop_cmd
 
-        if self.has_config(CONF_CURRENT_POSITION_DP):
+        if (
+            self.has_config(CONF_CURRENT_POSITION_DP)
+            and self._config[CONF_POSITIONING_MODE] != COVER_MODE_TIMED
+        ):
             curr_pos = self.dps_conf(CONF_CURRENT_POSITION_DP)
             if curr_pos is not None:
                 if self._config[CONF_POSITION_INVERTED]:
@@ -224,6 +252,21 @@ class LocaltuyaCover(LocalTuyaEntity, CoverEntity):
 
             # store the time of the last movement change
             self._timer_start = time.time()
+
+            if self._state in (self._open_cmd, self._close_cmd):
+                # Ensure the cover gets stopped even when the movement was not
+                # started from HA (e.g. from the app or a remote) and the device
+                # never reports the end of movement itself
+                if (
+                    self._previous_state in (self._open_cmd, self._close_cmd)
+                    or self._stop_task is None
+                    or self._stop_task.done()
+                ):
+                    self._schedule_stop_after_timeout(
+                        self._config[CONF_SPAN_TIME] + COVER_TIMEOUT_TOLERANCE
+                    )
+            elif self._state == self._stop_cmd:
+                self._cancel_scheduled_stop()
 
         # Keep record in last_state as long as not during connection/re-connection,
         # as last state will be used to restore the previous state
