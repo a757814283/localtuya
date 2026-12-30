@@ -127,8 +127,8 @@ class LocaltuyaVacuum(LocalTuyaEntity, StateVacuumEntity):
         return supported_features
 
     @property
-    def state(self):
-        """Return the vacuum state."""
+    def activity(self) -> VacuumActivity | None:
+        """Return the vacuum activity."""
         return self._state
 
     @property
