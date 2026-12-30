@@ -255,11 +255,19 @@ async def _merge_cloud_dps(hass, data, detected_dps):
     if not specs:
         return
 
+    # Current values reported by the cloud, keyed by DP code
+    cloud_values = {}
+    cloud_dev = cloud_api.device_list.get(data[CONF_DEVICE_ID], {})
+    for item in cloud_dev.get("status", []):
+        if "code" in item and "value" in item:
+            cloud_values[item["code"]] = item["value"]
+
     for item in specs.get("status", []) + specs.get("functions", []):
         dp_id = str(item.get("dp_id", item.get("code")))
         if dp_id.isdigit() and dp_id not in detected_dps:
-            # -1 marks DPs that were not reported locally by the device
-            detected_dps[dp_id] = -1
+            # Use the cloud value if known, -1 marks DPs that were not
+            # reported locally by the device
+            detected_dps[dp_id] = cloud_values.get(item.get("code"), -1)
 
 
 async def validate_input(hass: core.HomeAssistant, data):
