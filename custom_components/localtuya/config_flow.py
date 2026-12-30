@@ -1,4 +1,5 @@
 """Config flow for LocalTuya integration integration."""
+import asyncio
 import errno
 import logging
 import time
@@ -54,6 +55,8 @@ from .discovery import discover
 _LOGGER = logging.getLogger(__name__)
 
 ENTRIES_VERSION = 2
+
+CONNECT_TIMEOUT = 10
 
 PLATFORM_TO_ADD = "platform_to_add"
 NO_ADDITIONAL_ENTITIES = "no_additional_entities"
@@ -231,6 +234,34 @@ def config_schema():
     )
 
 
+async def _merge_cloud_dps(hass, data, detected_dps):
+    """Merge DP definitions from the Tuya cloud into the detected DP list."""
+    cloud_api = hass.data.get(DOMAIN, {}).get(DATA_CLOUD)
+    if cloud_api is None or not cloud_api.client_id:
+        return
+
+    try:
+        if not cloud_api.access_token:
+            await cloud_api.async_get_access_token()
+        if not cloud_api.access_token:
+            return
+        specs = await cloud_api.async_get_device_specifications(
+            data[CONF_DEVICE_ID]
+        )
+    except Exception as ex:  # pylint: disable=broad-except
+        _LOGGER.debug("Failed to fetch cloud DP specifications: %s", ex)
+        return
+
+    if not specs:
+        return
+
+    for item in specs.get("status", []) + specs.get("functions", []):
+        dp_id = str(item.get("dp_id", item.get("code")))
+        if dp_id.isdigit() and dp_id not in detected_dps:
+            # -1 marks DPs that were not reported locally by the device
+            detected_dps[dp_id] = -1
+
+
 async def validate_input(hass: core.HomeAssistant, data):
     """Validate the user input allows us to connect."""
     detected_dps = {}
@@ -239,18 +270,22 @@ async def validate_input(hass: core.HomeAssistant, data):
 
     reset_ids = None
     try:
-        interface = await pytuya.connect(
-            data[CONF_HOST],
-            data[CONF_DEVICE_ID],
-            data[CONF_LOCAL_KEY],
-            float(data[CONF_PROTOCOL_VERSION]),
-            data[CONF_ENABLE_DEBUG],
+        interface = await asyncio.wait_for(
+            pytuya.connect(
+                data[CONF_HOST],
+                data[CONF_DEVICE_ID],
+                data[CONF_LOCAL_KEY],
+                float(data[CONF_PROTOCOL_VERSION]),
+                data[CONF_ENABLE_DEBUG],
+            ),
+            timeout=CONNECT_TIMEOUT,
         )
         if CONF_RESET_DPIDS in data:
-            reset_ids_str = data[CONF_RESET_DPIDS].split(",")
             reset_ids = []
-            for reset_id in reset_ids_str:
-                reset_ids.append(int(reset_id.strip()))
+            for reset_id in data[CONF_RESET_DPIDS].split(","):
+                reset_id = reset_id.strip()
+                if reset_id:
+                    reset_ids.append(int(reset_id))
             _LOGGER.debug(
                 "Reset DPIDs configured: %s (%s)",
                 data[CONF_RESET_DPIDS],
@@ -259,21 +294,22 @@ async def validate_input(hass: core.HomeAssistant, data):
         try:
             detected_dps = await interface.detect_available_dps()
         except Exception as ex:
-            try:
-                _LOGGER.debug(
-                    "Initial state update failed (%s), trying reset command", ex
-                )
-                if len(reset_ids) > 0:
+            _LOGGER.warning("Initial state update failed: %s", ex)
+            # Keep the DPs that were already detected before the failure
+            detected_dps = dict(interface.dps_cache)
+            if reset_ids:
+                try:
                     await interface.reset(reset_ids)
                     detected_dps = await interface.detect_available_dps()
-            except Exception as ex:
-                _LOGGER.debug("No DPS able to be detected: %s", ex)
-                detected_dps = {}
+                except Exception as ex:
+                    _LOGGER.warning("No DPS able to be detected: %s", ex)
 
         # if manual DPs are set, merge these.
         _LOGGER.debug("Detected DPS: %s", detected_dps)
         if CONF_MANUAL_DPS in data:
-            manual_dps_list = [dps.strip() for dps in data[CONF_MANUAL_DPS].split(",")]
+            manual_dps_list = [
+                dps.strip() for dps in data[CONF_MANUAL_DPS].split(",") if dps.strip()
+            ]
             _LOGGER.debug(
                 "Manual DPS Setting: %s (%s)", data[CONF_MANUAL_DPS], manual_dps_list
             )
@@ -284,7 +320,7 @@ async def validate_input(hass: core.HomeAssistant, data):
                 if str(new_dps) not in detected_dps:
                     detected_dps[new_dps] = -1
 
-    except (ConnectionRefusedError, ConnectionResetError) as ex:
+    except (OSError, asyncio.TimeoutError) as ex:
         raise CannotConnect from ex
     except ValueError as ex:
         raise InvalidAuth from ex
@@ -292,9 +328,22 @@ async def validate_input(hass: core.HomeAssistant, data):
         if interface:
             await interface.close()
 
+    # Many devices only report a subset of their DPs in the local status
+    # response. Merge the DP list from the Tuya cloud device specifications
+    # (if available) so all DPs can be selected when configuring entities.
+    if detected_dps:
+        await _merge_cloud_dps(hass, data, detected_dps)
+
     # Indicate an error if no datapoints found as the rest of the flow
     # won't work in this case
     if not detected_dps:
+        _LOGGER.warning(
+            "No datapoints found for device %s (%s): verify that the device id, "
+            "local key and protocol version are correct and that the device "
+            "is reachable",
+            data.get(CONF_DEVICE_ID),
+            data.get(CONF_HOST),
+        )
         raise EmptyDpsList
 
     _LOGGER.debug("Total DPS: %s", detected_dps)

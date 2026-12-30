@@ -137,3 +137,43 @@ class TuyaCloudApi:
         # _LOGGER.debug("DEV_LIST: %s", self.device_list)
 
         return "ok"
+
+    @property
+    def client_id(self):
+        """Return the cloud client id."""
+        return self._client_id
+
+    @property
+    def access_token(self):
+        """Return the current access token."""
+        return self._access_token
+
+    async def async_get_device_specifications(self, device_id):
+        """Obtain the datapoint (DP) definitions of a device from the cloud."""
+        try:
+            resp = await self.async_make_request(
+                "GET", url=f"/v1.1/devices/{device_id}/specifications"
+            )
+        except requests.exceptions.RequestException as ex:
+            _LOGGER.debug("Failed to get specifications for %s: %s", device_id, ex)
+            return None
+
+        if not resp.ok:
+            _LOGGER.debug(
+                "Failed to get specifications for %s: status %s",
+                device_id,
+                resp.status_code,
+            )
+            return None
+
+        r_json = resp.json()
+        if not r_json.get("success"):
+            _LOGGER.debug(
+                "Failed to get specifications for %s: Error %s: %s",
+                device_id,
+                r_json.get("code"),
+                r_json.get("msg"),
+            )
+            return None
+
+        return r_json.get("result")
